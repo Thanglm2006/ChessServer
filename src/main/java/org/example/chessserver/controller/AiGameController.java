@@ -4,6 +4,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import org.example.chessserver.dto.AiMoveRequest;
 import org.example.chessserver.dto.AiBotMoveRequest;
+import org.example.chessserver.dto.AiEngineValidationRequest;
 import org.example.chessserver.dto.AiResignRequest;
 import org.example.chessserver.dto.AiStartRequest;
 import org.example.chessserver.security.JwtUtil;
@@ -36,6 +37,15 @@ public class AiGameController {
     @GetMapping("/engines")
     public ResponseEntity<Map<String, Object>> getAvailableEngines() {
         return ResponseEntity.ok(aiGameService.getAvailableEngines());
+    }
+
+    @PostMapping("/validate")
+    public ResponseEntity<Map<String, Object>> validateEngine(
+            HttpServletRequest request,
+            @RequestBody AiEngineValidationRequest validationRequest) {
+        getUserIdFromRequest(request);
+        return ResponseEntity.ok(aiGameService.validateEngine(
+                validationRequest.getEngine(), validationRequest.getAiModel()));
     }
 
     /**

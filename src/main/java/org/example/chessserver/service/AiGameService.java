@@ -13,7 +13,7 @@ import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
-import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestTemplate;
 
 import java.time.Duration;
@@ -65,6 +65,31 @@ public class AiGameService {
         }
     }
 
+    public Map<String, Object> validateEngine(String engine, String aiModel) {
+        String finalEngine = normalizeEngine(engine);
+        String finalModel = resolveModel(aiModel, finalEngine);
+        Map<String, Object> body = new HashMap<>();
+        body.put("engine", finalEngine);
+        body.put("model", finalModel);
+        try {
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.APPLICATION_JSON);
+            HttpEntity<Map<String, Object>> request = new HttpEntity<>(body, headers);
+            Map<String, Object> result = restTemplate.postForObject(aiApiUrl + "/validate", request, Map.class);
+            if (result == null || !Boolean.TRUE.equals(result.get("valid"))) {
+                throw new RuntimeException("AI engine validation returned no success response.");
+            }
+            return result;
+        } catch (HttpStatusCodeException e) {
+            throw aiApiException("Engine validation", e);
+        } catch (RuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            log.error("Engine validation request failed", e);
+            throw new RuntimeException("Could not validate AI engine: " + e.getMessage(), e);
+        }
+    }
+
     /**
      * Start a new game against Chess AI.
      */
@@ -74,8 +99,9 @@ public class AiGameService {
             throw new RuntimeException("Invalid player color. Must be WHITE or BLACK.");
         }
 
-        String finalModel = (aiModel == null || aiModel.trim().isEmpty()) ? "best_model" : aiModel;
         String finalEngine = normalizeEngine(engine);
+        String finalModel = resolveModel(aiModel, finalEngine);
+        validateEngine(finalEngine, finalModel);
         String gameId = UUID.randomUUID().toString();
         String gameKey = GAME_KEY_PREFIX + gameId;
         String userGameKey = CURRENT_GAME_KEY_PREFIX + userId;
@@ -84,7 +110,9 @@ public class AiGameService {
         state.put("gameId", gameId);
         state.put("userId", String.valueOf(userId));
         state.put("playerColor", finalColor);
-        state.put("aiModel", finalModel);
+        if (finalModel != null) {
+            state.put("aiModel", finalModel);
+        }
         state.put("engine", finalEngine);
         state.put("difficulty", String.valueOf(difficulty));
         state.put("isGameOver", "false");
@@ -168,8 +196,8 @@ public class AiGameService {
         }
 
         String currentFen = (String) entries.get("fen");
-        String aiModel = (String) entries.get("aiModel");
         String engine = normalizeEngine((String) entries.get("engine"));
+        String aiModel = resolveModel((String) entries.get("aiModel"), engine);
         int difficulty = Integer.parseInt((String) entries.get("difficulty"));
         String playerColor = (String) entries.get("playerColor");
 
@@ -307,7 +335,9 @@ public class AiGameService {
         if (fen == null || fen.trim().isEmpty()) {
             throw new RuntimeException("FEN cannot be empty.");
         }
-        return requestAiMove(fen, null, model, normalizeEngine(engine), difficulty);
+        String finalEngine = normalizeEngine(engine);
+        String finalModel = resolveModel(model, finalEngine);
+        return requestAiMove(fen, null, finalModel, finalEngine, difficulty);
     }
 
     private Map<String, Object> requestAiMove(String fen, String playerMove, String model, String engine, int difficulty) {
@@ -324,14 +354,18 @@ public class AiGameService {
             body.put("difficulty", difficulty);
 
             HttpEntity<Map<String, Object>> request = new HttpEntity<>(body, headers);
-            log.info("Sending move request to AI: fen={}, player_move={}, model={}", fen, playerMove, model);
+            log.info("Sending move request to AI: engine={}, model={}, player_move={}", engine, model, playerMove);
             return restTemplate.postForObject(url, request, Map.class);
-        } catch (HttpClientErrorException.BadRequest e) {
-            log.error("Invalid move sent to AI service", e);
-            throw new RuntimeException("Invalid move in this position: " + playerMove);
+        } catch (HttpStatusCodeException e) {
+            log.error("AI move request failed: engine={}, model={}, status={}, response={}", engine, model,
+                    e.getStatusCode(), e.getResponseBodyAsString(), e);
+            if (playerMove != null && e.getStatusCode().value() == 400) {
+                throw new RuntimeException("Invalid move in this position: " + playerMove, e);
+            }
+            throw aiApiException("Move generation", e);
         } catch (Exception e) {
             log.error("Error communicating with AI service", e);
-            throw new RuntimeException("Failed to get response from Chess AI service.");
+            throw new RuntimeException("Failed to get response from Chess AI service: " + e.getMessage(), e);
         }
     }
 
@@ -352,10 +386,47 @@ public class AiGameService {
 
             HttpEntity<Map<String, Object>> request = new HttpEntity<>(body, headers);
             return restTemplate.postForObject(url, request, Map.class);
+        } catch (HttpStatusCodeException e) {
+            log.error("AI first move request failed: engine={}, model={}, status={}, response={}", engine, model,
+                    e.getStatusCode(), e.getResponseBodyAsString(), e);
+            throw aiApiException("Opening move generation", e);
         } catch (Exception e) {
             log.error("Error getting opening move from AI service", e);
-            throw new RuntimeException("Failed to get opening move from Chess AI service.");
+            throw new RuntimeException("Failed to get opening move from Chess AI service: " + e.getMessage(), e);
         }
+    }
+
+    private String resolveModel(String requestedModel, String engine) {
+        if ("expert".equals(engine)) {
+            return null;
+        }
+
+        Map<String, Object> response = getAvailableModels();
+        Object rawModels = response.get("models");
+        String model = requestedModel == null || requestedModel.trim().isEmpty()
+                ? (String) response.get("default")
+                : requestedModel.trim();
+        if (model == null || model.isEmpty()) {
+            throw new RuntimeException("No RL checkpoint is available from the AI service.");
+        }
+
+        boolean isLoaded = rawModels instanceof List<?> models && models.stream()
+                .filter(Map.class::isInstance)
+                .map(Map.class::cast)
+                .anyMatch(item -> model.equals(item.get("key")));
+        if (!isLoaded) {
+            throw new RuntimeException("RL checkpoint '" + model + "' is not loaded by the AI service.");
+        }
+        return model;
+    }
+
+    private RuntimeException aiApiException(String operation, HttpStatusCodeException e) {
+        String detail = e.getResponseBodyAsString();
+        if (detail == null || detail.isBlank()) {
+            detail = e.getStatusText();
+        }
+        return new RuntimeException("AI API " + operation + " failed (HTTP "
+                + e.getStatusCode().value() + "): " + detail, e);
     }
 
     private String normalizeEngine(String engine) {
