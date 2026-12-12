@@ -3,6 +3,7 @@ package org.example.chessserver.controller;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import org.example.chessserver.dto.AiMoveRequest;
+import org.example.chessserver.dto.AiBotMoveRequest;
 import org.example.chessserver.dto.AiResignRequest;
 import org.example.chessserver.dto.AiStartRequest;
 import org.example.chessserver.security.JwtUtil;
@@ -30,6 +31,14 @@ public class AiGameController {
     }
 
     /**
+     * Get available move engines exposed by the FastAPI service.
+     */
+    @GetMapping("/engines")
+    public ResponseEntity<Map<String, Object>> getAvailableEngines() {
+        return ResponseEntity.ok(aiGameService.getAvailableEngines());
+    }
+
+    /**
      * Start a new game against Chess AI.
      */
     @PostMapping("/start")
@@ -40,10 +49,28 @@ public class AiGameController {
         Map<String, Object> game = aiGameService.startGame(
                 userId,
                 startRequest.getAiModel(),
+                startRequest.getEngine(),
                 startRequest.getDifficulty() != null ? startRequest.getDifficulty() : 3,
                 startRequest.getPlayerColor()
         );
         return ResponseEntity.ok(game);
+    }
+
+    /**
+     * Request one move from a selected bot. The frontend uses this endpoint to
+     * alternate two bots while retaining the board as a spectator view.
+     */
+    @PostMapping("/bot-move")
+    public ResponseEntity<Map<String, Object>> makeBotMove(
+            HttpServletRequest request,
+            @RequestBody AiBotMoveRequest moveRequest) {
+        getUserIdFromRequest(request);
+        return ResponseEntity.ok(aiGameService.makeBotMove(
+                moveRequest.getFen(),
+                moveRequest.getAiModel(),
+                moveRequest.getEngine(),
+                moveRequest.getDifficulty() != null ? moveRequest.getDifficulty() : 3
+        ));
     }
 
     /**

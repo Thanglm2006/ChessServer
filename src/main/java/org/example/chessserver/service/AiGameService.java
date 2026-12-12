@@ -52,15 +52,30 @@ public class AiGameService {
     }
 
     /**
+     * Fetch the RL, expert and hybrid engines from the FastAPI service.
+     */
+    public Map<String, Object> getAvailableEngines() {
+        try {
+            String url = aiApiUrl + "/engines";
+            log.info("Fetching available engines from: {}", url);
+            return restTemplate.getForObject(url, Map.class);
+        } catch (Exception e) {
+            log.error("Failed to fetch available engines from AI service", e);
+            throw new RuntimeException("Chess AI service is currently unavailable. Please make sure the AI server is running.");
+        }
+    }
+
+    /**
      * Start a new game against Chess AI.
      */
-    public Map<String, Object> startGame(int userId, String aiModel, int difficulty, String playerColor) {
+    public Map<String, Object> startGame(int userId, String aiModel, String engine, int difficulty, String playerColor) {
         String finalColor = (playerColor == null) ? "WHITE" : playerColor.toUpperCase();
         if (!"WHITE".equals(finalColor) && !"BLACK".equals(finalColor)) {
             throw new RuntimeException("Invalid player color. Must be WHITE or BLACK.");
         }
 
         String finalModel = (aiModel == null || aiModel.trim().isEmpty()) ? "best_model" : aiModel;
+        String finalEngine = normalizeEngine(engine);
         String gameId = UUID.randomUUID().toString();
         String gameKey = GAME_KEY_PREFIX + gameId;
         String userGameKey = CURRENT_GAME_KEY_PREFIX + userId;
@@ -70,6 +85,7 @@ public class AiGameService {
         state.put("userId", String.valueOf(userId));
         state.put("playerColor", finalColor);
         state.put("aiModel", finalModel);
+        state.put("engine", finalEngine);
         state.put("difficulty", String.valueOf(difficulty));
         state.put("isGameOver", "false");
 
@@ -77,6 +93,7 @@ public class AiGameService {
         response.put("gameId", gameId);
         response.put("playerColor", finalColor);
         response.put("aiModel", finalModel);
+        response.put("engine", finalEngine);
         response.put("difficulty", difficulty);
         response.put("isGameOver", false);
         response.put("result", null);
@@ -96,7 +113,7 @@ public class AiGameService {
             String initialFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
             log.info("Starting AI game {} for user {} as BLACK. Requesting AI opening move.", gameId, userId);
 
-            Map<String, Object> aiResponse = requestAiFirstMove(initialFen, finalModel, difficulty);
+            Map<String, Object> aiResponse = requestAiFirstMove(initialFen, finalModel, finalEngine, difficulty);
             String aiMoveSan = (String) aiResponse.get("ai_move_san");
             String newFen = (String) aiResponse.get("fen");
             boolean isGameOver = Boolean.TRUE.equals(aiResponse.get("is_game_over"));
@@ -152,11 +169,12 @@ public class AiGameService {
 
         String currentFen = (String) entries.get("fen");
         String aiModel = (String) entries.get("aiModel");
+        String engine = normalizeEngine((String) entries.get("engine"));
         int difficulty = Integer.parseInt((String) entries.get("difficulty"));
         String playerColor = (String) entries.get("playerColor");
 
         log.info("User {} making move {} in game {}", userId, playerMove, gameId);
-        Map<String, Object> aiResponse = requestAiMove(currentFen, playerMove, aiModel, difficulty);
+        Map<String, Object> aiResponse = requestAiMove(currentFen, playerMove, aiModel, engine, difficulty);
 
         String newFen = (String) aiResponse.get("fen");
         boolean isGameOver = Boolean.TRUE.equals(aiResponse.get("is_game_over"));
@@ -271,6 +289,7 @@ public class AiGameService {
         details.put("gameId", gameId);
         details.put("playerColor", entries.get("playerColor"));
         details.put("aiModel", entries.get("aiModel"));
+        details.put("engine", normalizeEngine((String) entries.get("engine")));
         details.put("difficulty", Integer.parseInt((String) entries.get("difficulty")));
         details.put("fen", entries.get("fen"));
         details.put("isGameOver", Boolean.parseBoolean((String) entries.get("isGameOver")));
@@ -284,7 +303,14 @@ public class AiGameService {
     /**
      * Request AI move from Python FastAPI.
      */
-    private Map<String, Object> requestAiMove(String fen, String playerMove, String model, int difficulty) {
+    public Map<String, Object> makeBotMove(String fen, String model, String engine, int difficulty) {
+        if (fen == null || fen.trim().isEmpty()) {
+            throw new RuntimeException("FEN cannot be empty.");
+        }
+        return requestAiMove(fen, null, model, normalizeEngine(engine), difficulty);
+    }
+
+    private Map<String, Object> requestAiMove(String fen, String playerMove, String model, String engine, int difficulty) {
         try {
             String url = aiApiUrl + "/move";
             HttpHeaders headers = new HttpHeaders();
@@ -294,6 +320,7 @@ public class AiGameService {
             body.put("fen", fen);
             body.put("player_move", playerMove);
             body.put("model", model);
+            body.put("engine", normalizeEngine(engine));
             body.put("difficulty", difficulty);
 
             HttpEntity<Map<String, Object>> request = new HttpEntity<>(body, headers);
@@ -311,7 +338,7 @@ public class AiGameService {
     /**
      * Request AI first move from Python FastAPI.
      */
-    private Map<String, Object> requestAiFirstMove(String fen, String model, int difficulty) {
+    private Map<String, Object> requestAiFirstMove(String fen, String model, String engine, int difficulty) {
         try {
             String url = aiApiUrl + "/ai-move-first";
             HttpHeaders headers = new HttpHeaders();
@@ -320,6 +347,7 @@ public class AiGameService {
             Map<String, Object> body = new HashMap<>();
             body.put("fen", fen);
             body.put("model", model);
+            body.put("engine", normalizeEngine(engine));
             body.put("difficulty", difficulty);
 
             HttpEntity<Map<String, Object>> request = new HttpEntity<>(body, headers);
@@ -328,6 +356,17 @@ public class AiGameService {
             log.error("Error getting opening move from AI service", e);
             throw new RuntimeException("Failed to get opening move from Chess AI service.");
         }
+    }
+
+    private String normalizeEngine(String engine) {
+        if (engine == null || engine.trim().isEmpty()) {
+            return "rl";
+        }
+        String normalized = engine.trim().toLowerCase(Locale.ROOT);
+        if (!Set.of("rl", "expert", "hybrid").contains(normalized)) {
+            throw new RuntimeException("Unsupported AI engine: " + engine);
+        }
+        return normalized;
     }
 
     /**

@@ -96,7 +96,7 @@ public class SwissPairingService {
                 newPairings.add(TournamentPairing.builder()
                         .round(round)
                         .whitePlayer(white.getUser())
-                        .blackPlayer(black.getUser())
+                        .blackPlayer(black.getUser())e
                         .isBye(false)
                         .build());
             }
