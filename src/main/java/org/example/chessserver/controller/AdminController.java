@@ -138,6 +138,16 @@ public class AdminController {
         return ResponseEntity.ok(Map.of("message", "Result submitted successfully"));
     }
 
+    @PostMapping("/pairings/{pairingId}/live-state")
+    public ResponseEntity<?> updatePairingLiveState(
+            HttpServletRequest request,
+            @PathVariable Integer pairingId,
+            @RequestBody Map<String, Object> body) {
+        verifyAdmin(request);
+        tournamentService.updatePairingLiveState(pairingId, body);
+        return ResponseEntity.ok(Map.of("message", "Live state updated"));
+    }
+
     @PostMapping("/pairings/{pairingId}/complete-game")
     public ResponseEntity<?> submitPairingGame(
             HttpServletRequest request,

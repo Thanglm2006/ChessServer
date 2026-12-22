@@ -194,11 +194,41 @@ def main():
             
             fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
             moves_history = []
+            san_history = []
             is_game_over = False
             last_move = ""
             step = 0
             
             print(f"Simulating AI play: {w_name} ({w_model}) vs {b_name} ({b_model})")
+
+            def publish_live_state(cur_fen, cur_move="", cur_eval=None):
+                try:
+                    live_payload = {
+                        "fen": cur_fen,
+                        "lastMove": cur_move,
+                        "history": san_history,
+                        "moves": [
+                            {
+                                "moveNumber": mv["moveNumber"],
+                                "sanMove": mv["sanMove"],
+                                "evaluation": mv["evaluation"],
+                            }
+                            for mv in moves_history
+                        ],
+                        "evaluation": cur_eval,
+                        "whiteLabel": w_model,
+                        "blackLabel": b_model,
+                    }
+                    requests.post(
+                        f"{API_BASE}/admin/pairings/{p_id}/live-state",
+                        json=live_payload,
+                        headers=admin_headers,
+                        timeout=3,
+                    )
+                except Exception:
+                    pass
+
+            publish_live_state(fen)
             
             while not is_game_over and step < 60: # Limit to 60 moves to avoid long runs
                 current_model = w_model if " w " in fen else b_model
@@ -236,6 +266,8 @@ def main():
                         "fenAfterMove": new_fen,
                         "evaluation": evaluation
                     })
+                    san_history.append(ai_move_san)
+                    publish_live_state(new_fen, ai_move_san, evaluation)
                     
                     fen = new_fen
                     last_move = ai_move_san

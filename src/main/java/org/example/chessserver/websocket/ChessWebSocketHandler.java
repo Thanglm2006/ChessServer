@@ -32,6 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class ChessWebSocketHandler extends TextWebSocketHandler {
 
     private final Map<Integer, WebSocketSession> sessions = new ConcurrentHashMap<>();
+    private final Map<Integer, Set<Integer>> pairingSpectators = new ConcurrentHashMap<>();
     private final GameRepository gameRepository;
     private final UserRepository userRepository;
     private final FriendshipRepository friendshipRepository;
@@ -93,6 +94,8 @@ public class ChessWebSocketHandler extends TextWebSocketHandler {
                 case "INVITE_FRIEND" -> handleInviteFriend(json, userId);
                 case "ACCEPT_INVITE" -> handleAcceptInvite(json.getInt("hostId"), userId);
                 case "TOURNAMENT_JOIN_LOBBY" -> tournamentService.joinLobby(json.getInt("pairingId"), userId);
+                case "SPECTATE_JOIN" -> handleSpectateJoin(json.getInt("pairingId"), userId);
+                case "SPECTATE_LEAVE" -> handleSpectateLeave(json.getInt("pairingId"), userId);
             }
         } catch (Exception e) {
             log.error("Error handling web socket text message", e);
@@ -184,6 +187,7 @@ public class ChessWebSocketHandler extends TextWebSocketHandler {
         data.put("fen", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
         if (pairingId != null) {
             data.put("pairingId", String.valueOf(pairingId));
+            redisTemplate.opsForValue().set("tournament:pairing:game:" + pairingId, gameId, Duration.ofSeconds(7200));
         }
         redisTemplate.opsForHash().putAll(gameKey, data);
         redisTemplate.opsForValue().set("user:current_game:" + u1, gameId, Duration.ofSeconds(7200));
@@ -338,6 +342,28 @@ public class ChessWebSocketHandler extends TextWebSocketHandler {
                 .put("fen", newFen)
                 .put("timeRemaining", timeRemaining).toString());
 
+        if (data.containsKey("pairingId")) {
+            try {
+                int pairingId = Integer.parseInt(data.get("pairingId"));
+                long wTime = isWhite ? timeRemaining : Long.parseLong(data.get("time_white"));
+                long bTime = isWhite ? Long.parseLong(data.get("time_black")) : timeRemaining;
+                JSONObject spectatorMove = new JSONObject()
+                        .put("type", "SPECTATOR_MOVE")
+                        .put("pairingId", pairingId)
+                        .put("gameId", gameId)
+                        .put("move", moveStr)
+                        .put("fen", newFen)
+                        .put("history", gameRedisService.getHistory(gameId))
+                        .put("timeWhite", wTime)
+                        .put("timeBlack", bTime)
+                        .put("lastMoveTime", now)
+                        .put("source", "ws");
+                broadcastToSpectators(pairingId, spectatorMove.toString());
+            } catch (Exception e) {
+                log.error("Failed to broadcast spectator move", e);
+            }
+        }
+
         String status = gameService.getGameStatus(board);
         if (!status.equals("CONTINUE") && !status.equals("CHECK")) {
             handleEndGame(gameId, userId, status);
@@ -427,10 +453,18 @@ public class ChessWebSocketHandler extends TextWebSocketHandler {
         if (data.containsKey("pairingId")) {
             try {
                 int pairingId = Integer.parseInt(data.get("pairingId"));
+                redisTemplate.delete("tournament:pairing:game:" + pairingId);
                 Game latestGame = gameRepository.findLatestGameBetweenPlayers(w, b);
                 if (latestGame != null) {
                     tournamentService.linkPairingGameAndSubmit(pairingId, latestGame, result);
                 }
+                JSONObject spectatorEnd = new JSONObject()
+                        .put("type", "SPECTATOR_GAME_OVER")
+                        .put("pairingId", pairingId)
+                        .put("result", result)
+                        .put("reason", reason)
+                        .put("gameId", latestGame != null ? latestGame.getGameId() : JSONObject.NULL);
+                broadcastToSpectators(pairingId, spectatorEnd.toString());
             } catch (Exception e) {
                 log.error("Failed to link tournament game and submit pairing result", e);
             }
@@ -462,10 +496,49 @@ public class ChessWebSocketHandler extends TextWebSocketHandler {
         }
     }
 
+    private void handleSpectateJoin(int pairingId, int userId) throws Exception {
+        pairingSpectators.computeIfAbsent(pairingId, k -> ConcurrentHashMap.newKeySet()).add(userId);
+        sendToUser(userId, new JSONObject()
+                .put("type", "SPECTATOR_JOINED")
+                .put("pairingId", pairingId)
+                .toString());
+    }
+
+    private void handleSpectateLeave(int pairingId, int userId) {
+        Set<Integer> spectators = pairingSpectators.get(pairingId);
+        if (spectators != null) {
+            spectators.remove(userId);
+            if (spectators.isEmpty()) {
+                pairingSpectators.remove(pairingId, spectators);
+            }
+        }
+    }
+
+    public void broadcastToSpectators(int pairingId, String message) {
+        Set<Integer> spectators = pairingSpectators.get(pairingId);
+        if (spectators == null || spectators.isEmpty()) return;
+        for (Integer spectatorId : new ArrayList<>(spectators)) {
+            WebSocketSession s = sessions.get(spectatorId);
+            if (s != null && s.isOpen()) {
+                try {
+                    synchronized (s) {
+                        s.sendMessage(new TextMessage(message));
+                    }
+                } catch (Exception e) {
+                    log.debug("Failed to send spectator update to user {}", spectatorId, e);
+                }
+            } else {
+                spectators.remove(spectatorId);
+            }
+        }
+    }
+
     public void sendToUser(int userId, String message) throws Exception {
         WebSocketSession session = sessions.get(userId);
         if (session != null && session.isOpen()) {
-            session.sendMessage(new TextMessage(message));
+            synchronized (session) {
+                session.sendMessage(new TextMessage(message));
+            }
         }
     }
 
@@ -479,6 +552,7 @@ public class ChessWebSocketHandler extends TextWebSocketHandler {
         int userId = getUserIdBySession(session);
         sessions.values().remove(session);
         if (userId != -1) {
+            pairingSpectators.values().forEach(set -> set.remove(userId));
             broadcastPresence(userId, false);
         }
     }

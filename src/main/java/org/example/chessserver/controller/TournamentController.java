@@ -65,6 +65,13 @@ public class TournamentController {
         return ResponseEntity.ok(tournamentService.getStandings(tournamentId));
     }
 
+    @GetMapping("/{tournamentId}/pairings/{pairingId}/live")
+    public ResponseEntity<Map<String, Object>> getLivePairing(
+            @PathVariable Integer tournamentId,
+            @PathVariable Integer pairingId) {
+        return ResponseEntity.ok(tournamentService.getLivePairingState(tournamentId, pairingId));
+    }
+
     @GetMapping("/{tournamentId}/my-pairing")
     public ResponseEntity<MyPairingDto> getMyPairing(
             HttpServletRequest request,

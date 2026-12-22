@@ -316,6 +316,17 @@ public class TournamentService {
         pairing.setResult(result);
         pairingRepository.save(pairing);
 
+        Boolean hadSimulatedLive = redisTemplate.delete(simulatedLiveKey(pairingId));
+        if (Boolean.TRUE.equals(hadSimulatedLive)) {
+            JSONObject spectatorEnd = new JSONObject()
+                    .put("type", "SPECTATOR_GAME_OVER")
+                    .put("pairingId", pairingId)
+                    .put("result", result)
+                    .put("reason", "GAME_ENDED")
+                    .put("gameId", pairing.getGame() != null ? pairing.getGame().getGameId() : JSONObject.NULL);
+            webSocketHandler.broadcastToSpectators(pairingId, spectatorEnd.toString());
+        }
+
         // Check if all pairings in the current round are completed
         TournamentRound round = pairing.getRound();
         List<TournamentPairing> roundPairings = pairingRepository.findByRoundRoundId(round.getRoundId());
@@ -577,6 +588,181 @@ public class TournamentService {
                 .result(p.getResult())
                 .isBye(p.getIsBye())
                 .build();
+    }
+
+    private String simulatedLiveKey(Integer pairingId) {
+        return "tournament:pairing:live:" + pairingId;
+    }
+
+    public void updatePairingLiveState(Integer pairingId, Map<String, Object> body) {
+        TournamentPairing pairing = pairingRepository.findById(pairingId)
+                .orElseThrow(() -> new RuntimeException("Pairing not found"));
+
+        String fen = body.get("fen") != null ? String.valueOf(body.get("fen"))
+                : "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        Object movesObj = body.get("moves");
+        Object historyObj = body.get("history");
+        Object lastMoveObj = body.get("lastMove");
+        Object evalObj = body.get("evaluation");
+        Object whiteLabelObj = body.get("whiteLabel");
+        Object blackLabelObj = body.get("blackLabel");
+
+        long now = System.currentTimeMillis();
+        Map<String, Object> snapshot = new HashMap<>();
+        snapshot.put("type", "SPECTATOR_MOVE");
+        snapshot.put("pairingId", pairingId);
+        snapshot.put("tournamentId", pairing.getRound().getTournament().getTournamentId());
+        snapshot.put("roundNumber", pairing.getRound().getRoundNumber());
+        snapshot.put("fen", fen);
+        snapshot.put("moves", movesObj != null ? movesObj : Collections.emptyList());
+        snapshot.put("history", historyObj != null ? historyObj : Collections.emptyList());
+        snapshot.put("lastMove", lastMoveObj != null ? lastMoveObj : "");
+        snapshot.put("evaluation", evalObj);
+        snapshot.put("whiteLabel", whiteLabelObj);
+        snapshot.put("blackLabel", blackLabelObj);
+        snapshot.put("lastMoveTime", now);
+        snapshot.put("source", "simulated");
+
+        String json = new JSONObject(snapshot).toString();
+        redisTemplate.opsForValue().set(simulatedLiveKey(pairingId), json, Duration.ofHours(2));
+        webSocketHandler.broadcastToSpectators(pairingId, json);
+    }
+
+    public Map<String, Object> getLivePairingState(Integer tournamentId, Integer pairingId) {
+        TournamentPairing pairing = pairingRepository.findById(pairingId)
+                .orElseThrow(() -> new RuntimeException("Pairing not found"));
+
+        if (!pairing.getRound().getTournament().getTournamentId().equals(tournamentId)) {
+            throw new RuntimeException("Pairing does not belong to this tournament");
+        }
+
+        Integer whiteRating = pairing.getWhitePlayer() != null
+                ? eloRatingRepository.findById(pairing.getWhitePlayer().getUserId()).map(EloRating::getRating).orElse(1200)
+                : null;
+        Integer blackRating = pairing.getBlackPlayer() != null
+                ? eloRatingRepository.findById(pairing.getBlackPlayer().getUserId()).map(EloRating::getRating).orElse(1200)
+                : null;
+
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("pairingId", pairing.getPairingId());
+        response.put("tournamentId", tournamentId);
+        response.put("tournamentStatus", pairing.getRound().getTournament().getStatus());
+        response.put("roundNumber", pairing.getRound().getRoundNumber());
+        response.put("whitePlayerId", pairing.getWhitePlayer() != null ? pairing.getWhitePlayer().getUserId() : null);
+        response.put("whitePlayerName", pairing.getWhitePlayer() != null ? pairing.getWhitePlayer().getUsername() : "BYE");
+        response.put("whitePlayerRating", whiteRating);
+        response.put("blackPlayerId", pairing.getBlackPlayer() != null ? pairing.getBlackPlayer().getUserId() : null);
+        response.put("blackPlayerName", pairing.getBlackPlayer() != null ? pairing.getBlackPlayer().getUsername() : "BYE");
+        response.put("blackPlayerRating", blackRating);
+        response.put("isBye", Boolean.TRUE.equals(pairing.getIsBye()));
+        response.put("result", pairing.getResult());
+        response.put("gameId", pairing.getGame() != null ? pairing.getGame().getGameId() : null);
+        response.put("fen", "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+        response.put("moves", Collections.emptyList());
+        response.put("history", Collections.emptyList());
+        response.put("status", "WAITING");
+        response.put("source", "none");
+
+        if (pairing.getResult() != null) {
+            response.put("status", "FINISHED");
+            if (pairing.getGame() != null) {
+                List<GameMove> dbMoves = new ArrayList<>(
+                        gameMoveRepository.findByGameGameIdOrderByMoveNumberAsc(pairing.getGame().getGameId())
+                );
+                dbMoves.sort(Comparator.comparing(GameMove::getMoveNumber)
+                        .thenComparing(m -> m.getMoveId() != null ? m.getMoveId() : 0));
+                if (!dbMoves.isEmpty()) {
+                    List<String> history = new ArrayList<>();
+                    List<Map<String, Object>> moveDtos = new ArrayList<>();
+                    for (GameMove m : dbMoves) {
+                        history.add(m.getSanMove());
+                        Map<String, Object> item = new LinkedHashMap<>();
+                        item.put("moveNumber", m.getMoveNumber());
+                        item.put("sanMove", m.getSanMove());
+                        item.put("evaluation", m.getEvaluation());
+                        moveDtos.add(item);
+                    }
+                    response.put("history", history);
+                    response.put("moves", moveDtos);
+                    GameMove last = dbMoves.get(dbMoves.size() - 1);
+                    if (last.getFenAfterMove() != null) {
+                        response.put("fen", last.getFenAfterMove());
+                    }
+                    response.put("lastMove", last.getSanMove());
+                    response.put("evaluation", last.getEvaluation());
+                }
+            }
+            return response;
+        }
+
+        // 1. Check simulated live state in Redis
+        String simJson = redisTemplate.opsForValue().get(simulatedLiveKey(pairingId));
+        if (simJson != null && !simJson.isBlank()) {
+            try {
+                JSONObject simObj = new JSONObject(simJson);
+                response.put("status", "LIVE");
+                response.put("source", "simulated");
+                response.put("fen", simObj.optString("fen", (String) response.get("fen")));
+                response.put("lastMove", simObj.optString("lastMove", ""));
+                response.put("lastMoveTime", simObj.optLong("lastMoveTime", System.currentTimeMillis()));
+                if (!simObj.isNull("evaluation")) {
+                    response.put("evaluation", simObj.opt("evaluation"));
+                }
+                if (!simObj.isNull("whiteLabel")) {
+                    response.put("whiteLabel", simObj.optString("whiteLabel"));
+                }
+                if (!simObj.isNull("blackLabel")) {
+                    response.put("blackLabel", simObj.optString("blackLabel"));
+                }
+                if (simObj.has("history")) {
+                    response.put("history", simObj.getJSONArray("history").toList());
+                }
+                if (simObj.has("moves")) {
+                    response.put("moves", simObj.getJSONArray("moves").toList());
+                }
+                return response;
+            } catch (Exception e) {
+                log.warn("Failed to parse simulated live state for pairing {}", pairingId, e);
+            }
+        }
+
+        // 2. Check active WebSocket game in Redis
+        String activeGameId = redisTemplate.opsForValue().get("tournament:pairing:game:" + pairingId);
+        if (activeGameId == null && pairing.getWhitePlayer() != null) {
+            String candidate = redisTemplate.opsForValue().get("user:current_game:" + pairing.getWhitePlayer().getUserId());
+            if (candidate != null) {
+                Map<String, String> cData = gameRedisService.getGameData(candidate);
+                if (String.valueOf(pairingId).equals(cData.get("pairingId"))) {
+                    activeGameId = candidate;
+                }
+            }
+        }
+        if (activeGameId != null) {
+            Map<String, String> gameData = gameRedisService.getGameData(activeGameId);
+            if (gameData != null && !gameData.isEmpty()) {
+                List<String> history = gameRedisService.getHistory(activeGameId);
+                response.put("status", "LIVE");
+                response.put("source", "ws");
+                response.put("activeGameId", activeGameId);
+                response.put("fen", gameData.getOrDefault("fen", (String) response.get("fen")));
+                response.put("history", history != null ? history : Collections.emptyList());
+                if (history != null && !history.isEmpty()) {
+                    response.put("lastMove", history.get(history.size() - 1));
+                }
+                if (gameData.containsKey("time_white")) {
+                    response.put("timeWhite", Long.parseLong(gameData.get("time_white")));
+                }
+                if (gameData.containsKey("time_black")) {
+                    response.put("timeBlack", Long.parseLong(gameData.get("time_black")));
+                }
+                if (gameData.containsKey("last_move_time")) {
+                    response.put("lastMoveTime", Long.parseLong(gameData.get("last_move_time")));
+                }
+                return response;
+            }
+        }
+
+        return response;
     }
 
     @Transactional
