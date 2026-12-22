@@ -65,18 +65,6 @@ public class TournamentController {
         return ResponseEntity.ok(tournamentService.getStandings(tournamentId));
     }
 
-    @GetMapping("/{tournamentId}/rounds")
-    public ResponseEntity<List<TournamentRoundDto>> getRounds(@PathVariable Integer tournamentId) {
-        return ResponseEntity.ok(tournamentService.getRounds(tournamentId));
-    }
-
-    @GetMapping("/{tournamentId}/pairings/{roundId}")
-    public ResponseEntity<List<TournamentPairingDto>> getPairingsByRound(
-            @PathVariable Integer tournamentId,
-            @PathVariable Integer roundId) {
-        return ResponseEntity.ok(tournamentService.getPairingsByRound(roundId));
-    }
-
     @GetMapping("/{tournamentId}/my-pairing")
     public ResponseEntity<MyPairingDto> getMyPairing(
             HttpServletRequest request,
