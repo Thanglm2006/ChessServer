@@ -9,7 +9,7 @@ import sys
 import websocket
 
 # Configuration
-API_BASE = "https://chess.caelestial.store/api"
+API_BASE = "https://chess.caelestial.cv/api"
 WS_BASE = "wss://chess.caelestial.store/ws"
 AI_API_BASE = "http://localhost:3210/api"
 SECRET_CODE = "ADMIN_SECRET_KEY_2026"
