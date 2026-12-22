@@ -3,6 +3,7 @@ import requests
 import json
 import time
 import sys
+import traceback
 
 class Tee:
     def __init__(self, *files):
@@ -140,20 +141,23 @@ def main():
     # 7. Simulating Rounds
     for round_num in range(1, 4):
         print(f"\n=================== SIMULATING ROUND {round_num} ===================")
-        # Wait a moment for pairings to generate
-        time.sleep(1)
-        
-        # Get pairings for current round
-        # To get current round, get rounds list first
-        rounds_res = requests.get(f"{API_BASE}/tournaments/{t_id}/rounds", headers=admin_headers)
-        if rounds_res.status_code != 200:
-            # Fallback to public endpoints if needed, but since we are admin we can use the same
-            rounds_res = requests.get(f"{API_BASE}/tournaments/{t_id}/rounds")
-            
-        rounds = rounds_res.json()
-        current_round = [r for r in rounds if r["roundNumber"] == round_num]
+        # Wait for pairings to generate (round 2+ starts after the 30s Redis break)
+        current_round = []
+        rounds = []
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            rounds_res = requests.get(f"{API_BASE}/tournaments/{t_id}/rounds", headers=admin_headers)
+            if rounds_res.status_code != 200:
+                rounds_res = requests.get(f"{API_BASE}/tournaments/{t_id}/rounds")
+            if rounds_res.status_code == 200:
+                rounds = rounds_res.json()
+                current_round = [r for r in rounds if r["roundNumber"] == round_num]
+                if current_round:
+                    break
+            time.sleep(2)
+
         if not current_round:
-            print(f"Could not find round {round_num} in response: {rounds}")
+            print(f"Could not find round {round_num} after waiting. Last response: {rounds}")
             break
             
         round_id = current_round[0]["roundId"]
@@ -171,6 +175,10 @@ def main():
             
             if is_bye or b_name == "BYE" or w_name == "BYE":
                 print(f"Pairing {p_id}: {w_name} gets a BYE. Auto-scoring 1-0.")
+                continue
+
+            if p.get("result") is not None:
+                print(f"Pairing {p_id}: {w_name} vs {b_name} already has result {p.get('result')}, skipping.")
                 continue
                 
             print(f"\nPlaying Game: [White] {w_name} vs [Black] {b_name}")
@@ -233,7 +241,7 @@ def main():
             
             # Final game result
             final_result = "1/2-1/2"
-            if is_game_over and result:
+            if is_game_over and result in ("1-0", "0-1", "1/2-1/2"):
                 final_result = result
             elif step >= 60:
                 final_result = "1/2-1/2" # Draw by move limit
@@ -270,11 +278,23 @@ def main():
         print(f"Rank {idx+1}: {st['username']} - Score: {st['currentScore']} (Buchholz: {st['buchholz']}, SB: {st['sonnebornBerger']})")
 
 if __name__ == "__main__":
+    orig_stdout = sys.stdout
+    orig_stderr = sys.stderr
     log_file = open("tournament_simulation.log", "w", encoding="utf-8")
-    sys.stdout = Tee(sys.stdout, log_file)
-    sys.stderr = Tee(sys.stderr, log_file)
+    sys.stdout = Tee(orig_stdout, log_file)
+    sys.stderr = Tee(orig_stderr, log_file)
+    exit_code = 0
     try:
         main()
+    except KeyboardInterrupt:
+        print("\nInterrupted by user.")
+        exit_code = 130
+    except Exception:
+        traceback.print_exc()
+        exit_code = 1
     finally:
+        sys.stdout = orig_stdout
+        sys.stderr = orig_stderr
         log_file.close()
+    sys.exit(exit_code)
 
