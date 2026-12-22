@@ -245,8 +245,21 @@ public class TournamentService {
         tournamentRepository.delete(t);
     }
 
+    private String simulatedTournamentKey(Integer tournamentId) {
+        return "tournament:simulated:" + tournamentId;
+    }
+
+    private boolean isSimulatedTournament(Integer tournamentId) {
+        return Boolean.TRUE.equals(redisTemplate.hasKey(simulatedTournamentKey(tournamentId)));
+    }
+
     @Transactional
     public void startTournament(Integer tournamentId) {
+        startTournament(tournamentId, false);
+    }
+
+    @Transactional
+    public void startTournament(Integer tournamentId, boolean simulated) {
         Tournament t = tournamentRepository.findById(tournamentId)
                 .orElseThrow(() -> new RuntimeException("Tournament not found"));
 
@@ -261,6 +274,14 @@ public class TournamentService {
             log.warn("Tournament {} (ID: {}) auto-finished because it has less than 2 participants (found {}).", 
                     t.getTournamentName(), t.getTournamentId(), participants.size());
             return;
+        }
+
+        if (simulated) {
+            redisTemplate.opsForValue().set(simulatedTournamentKey(tournamentId), "1", Duration.ofHours(6));
+            log.info("Tournament {} (ID: {}) started in simulated mode (lobby timeout & round break disabled).",
+                    t.getTournamentName(), t.getTournamentId());
+        } else {
+            redisTemplate.delete(simulatedTournamentKey(tournamentId));
         }
 
         t.setStatus("ONGOING");
@@ -307,18 +328,24 @@ public class TournamentService {
             updateTournamentScoresAndTiebreaks(round.getTournament().getTournamentId());
 
             // Check if there are more rounds
+            int tournamentId = round.getTournament().getTournamentId();
+            boolean simulated = isSimulatedTournament(tournamentId);
             int nextRoundNum = round.getRoundNumber() + 1;
             if (nextRoundNum <= round.getTournament().getTotalRounds()) {
-                String breakKey = "tournament:break:next-round:" + round.getTournament().getTournamentId();
+                if (simulated) {
+                    generateRound(round.getTournament(), nextRoundNum);
+                    return;
+                }
+                String breakKey = "tournament:break:next-round:" + tournamentId;
                 redisTemplate.opsForValue().set(breakKey, String.valueOf(nextRoundNum), Duration.ofSeconds(30));
 
                 JSONObject breakMsg = new JSONObject()
                         .put("type", "ROUND_BREAK_START")
-                        .put("tournamentId", round.getTournament().getTournamentId())
+                        .put("tournamentId", tournamentId)
                         .put("nextRoundNumber", nextRoundNum)
                         .put("breakDurationSeconds", 30);
 
-                List<TournamentParticipant> participants = participantRepository.findByIdTournamentId(round.getTournament().getTournamentId());
+                List<TournamentParticipant> participants = participantRepository.findByIdTournamentId(tournamentId);
                 for (TournamentParticipant p : participants) {
                     if (webSocketHandler.isUserOnline(p.getUser().getUserId())) {
                         try {
@@ -332,6 +359,9 @@ public class TournamentService {
                 // Auto finish tournament
                 round.getTournament().setStatus("FINISHED");
                 tournamentRepository.save(round.getTournament());
+                if (simulated) {
+                    redisTemplate.delete(simulatedTournamentKey(tournamentId));
+                }
             }
         }
     }
@@ -346,6 +376,7 @@ public class TournamentService {
         roundRepository.save(round);
 
         List<TournamentPairing> pairings = swissPairingService.generatePairings(tournament, round);
+        boolean simulated = isSimulatedTournament(tournament.getTournamentId());
         for (TournamentPairing p : pairings) {
             pairingRepository.save(p);
             
@@ -358,7 +389,7 @@ public class TournamentService {
                     participant.setByeReceived(true);
                     participantRepository.save(participant);
                 }
-            } else {
+            } else if (!simulated) {
                 p.setLobbyStartedAt(ZonedDateTime.now());
                 pairingRepository.save(p);
                 
@@ -727,6 +758,10 @@ public class TournamentService {
         log.info("Recovery: Found {} ongoing tournaments in the system.", ongoingTournaments.size());
 
         for (Tournament t : ongoingTournaments) {
+            if (isSimulatedTournament(t.getTournamentId())) {
+                log.info("Recovery: Skipping simulated tournament ID: {}, Name: {}", t.getTournamentId(), t.getTournamentName());
+                continue;
+            }
             log.info("Recovery: Inspecting tournament ID: {}, Name: {}", t.getTournamentId(), t.getTournamentName());
             try {
                 TournamentRound latestRound = roundRepository.findFirstByTournamentTournamentIdOrderByRoundNumberDesc(t.getTournamentId())

@@ -130,9 +130,14 @@ def main():
         else:
             print(f"Bot {username} failed to join: {join_res.status_code} - {join_res.text}")
             
-    # 6. Admin Starts Tournament
+    # 6. Admin Starts Tournament (simulated=true disables 30s lobby timeout and round break)
     print("\n--- 6. Starting Tournament ---")
-    start_res = requests.post(f"{API_BASE}/admin/tournaments/{t_id}/start", json={}, headers=admin_headers)
+    start_res = requests.post(
+        f"{API_BASE}/admin/tournaments/{t_id}/start",
+        params={"simulated": "true"},
+        json={},
+        headers=admin_headers
+    )
     if start_res.status_code != 200:
         print(f"Failed to start tournament: {start_res.status_code} - {start_res.text}")
         sys.exit(1)

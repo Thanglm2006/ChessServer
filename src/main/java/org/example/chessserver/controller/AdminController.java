@@ -111,9 +111,10 @@ public class AdminController {
     @PostMapping("/tournaments/{tournamentId}/start")
     public ResponseEntity<?> startTournament(
             HttpServletRequest request,
-            @PathVariable Integer tournamentId) {
+            @PathVariable Integer tournamentId,
+            @RequestParam(defaultValue = "false") boolean simulated) {
         verifyAdmin(request);
-        tournamentService.startTournament(tournamentId);
+        tournamentService.startTournament(tournamentId, simulated);
         return ResponseEntity.ok(Map.of("message", "Tournament started successfully"));
     }
 
