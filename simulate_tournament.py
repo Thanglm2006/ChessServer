@@ -4,6 +4,7 @@ import os
 import time
 import sys
 import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 class Tee:
     def __init__(self, *files):
@@ -22,9 +23,10 @@ API_BASE = os.getenv("CHESS_API_BASE", "http://localhost:8087/api")
 ADMIN_EMAIL = os.getenv("CHESS_ADMIN_EMAIL", "thanglm.24ai@vku.udn.vn")
 ADMIN_PASSWORD = os.getenv("CHESS_ADMIN_PASSWORD", "Thang#2006")
 SECRET_CODE = os.getenv("CHESS_ADMIN_SECRET_CODE", "ADMIN_SECRET_KEY_2026")
-AI_ENGINE = os.getenv("CHESS_AI_ENGINE", "rl").lower()
 AI_DIFFICULTY = int(os.getenv("CHESS_AI_DIFFICULTY", "3"))
+MAX_CONCURRENT_GAMES = max(1, int(os.getenv("CHESS_MAX_CONCURRENT_GAMES", "4")))
 REQUEST_TIMEOUT = 15
+START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 
 def create_bot_users():
     print("--- 1. Creating Bot Users ---")
@@ -62,6 +64,117 @@ def login_user(email, password):
         print(f"Login failed for {email}: {res.status_code} - {res.text}")
         return None
 
+
+def simulate_pairing(pairing, bot_token_by_name, admin_headers):
+    pairing_id = pairing["pairingId"]
+    white_name = pairing["whitePlayerName"]
+    black_name = pairing["blackPlayerName"]
+
+    print(
+        f"\nPlaying pairing {pairing_id}: [White] {white_name} (expert) "
+        f"vs [Black] {black_name} (expert)"
+    )
+
+    fen = START_FEN
+    moves_history = []
+    san_history = []
+    is_game_over = False
+    game_result = None
+
+    def publish_live_state(cur_fen, cur_move="", cur_eval=None):
+        live_payload = {
+            "fen": cur_fen,
+            "lastMove": cur_move,
+            "history": san_history,
+            "moves": [
+                {
+                    "moveNumber": move["moveNumber"],
+                    "sanMove": move["sanMove"],
+                    "evaluation": move["evaluation"],
+                }
+                for move in moves_history
+            ],
+            "evaluation": cur_eval,
+            "whiteLabel": "expert",
+            "blackLabel": "expert",
+        }
+        try:
+            requests.post(
+                f"{API_BASE}/admin/pairings/{pairing_id}/live-state",
+                json=live_payload,
+                headers=admin_headers,
+                timeout=3,
+            )
+        except requests.RequestException:
+            pass
+
+    publish_live_state(fen)
+
+    while not is_game_over and len(moves_history) < 60:
+        is_white_turn = " w " in fen
+        current_player = white_name if is_white_turn else black_name
+        payload = {
+            "fen": fen,
+            "aiModel": None,
+            "engine": "expert",
+            "difficulty": AI_DIFFICULTY,
+        }
+        move_res = requests.post(
+            f"{API_BASE}/ai/bot-move",
+            json=payload,
+            headers={"Authorization": f"Bearer {bot_token_by_name[current_player]}"},
+            timeout=REQUEST_TIMEOUT,
+        )
+        if move_res.status_code != 200:
+            raise RuntimeError(
+                f"Pairing {pairing_id}: expert bot-move failed "
+                f"({move_res.status_code}): {move_res.text}"
+            )
+
+        move_data = move_res.json()
+        san_move = move_data.get("ai_move_san")
+        new_fen = move_data.get("fen")
+        is_game_over = move_data.get("is_game_over", False)
+        if not san_move or not new_fen:
+            raise RuntimeError(f"Pairing {pairing_id}: backend returned an incomplete move")
+        if is_game_over:
+            game_result = move_data.get("result")
+
+        evaluation = move_data.get("evaluation")
+        if evaluation is None:
+            evaluation = 0.0
+        moves_history.append({
+            "moveNumber": (len(moves_history) // 2) + 1,
+            "sanMove": san_move,
+            "fenAfterMove": new_fen,
+            "evaluation": evaluation,
+        })
+        san_history.append(san_move)
+        publish_live_state(new_fen, san_move, evaluation)
+        fen = new_fen
+
+    if is_game_over and game_result in {"1-0", "0-1", "1/2-1/2"}:
+        final_result = game_result
+    elif len(moves_history) >= 60:
+        final_result = "1/2-1/2"
+    else:
+        raise RuntimeError(f"Pairing {pairing_id}: game ended without a valid result")
+
+    pgn_parts = []
+    for index, move in enumerate(moves_history):
+        if index % 2 == 0:
+            pgn_parts.append(f"{move['moveNumber']}. {move['sanMove']}")
+        else:
+            pgn_parts.append(move["sanMove"])
+
+    submit_payload = {
+        "result": final_result,
+        "pgnData": " ".join(pgn_parts),
+        "moves": moves_history,
+    }
+    print(f"Pairing {pairing_id} completed in {len(moves_history)} plies: {final_result}")
+    return pairing_id, submit_payload
+
 def main():
     # 1. Create bots
     bots = create_bot_users()
@@ -86,25 +199,7 @@ def main():
         print(f"Not enough bots logged in ({len(bot_tokens)}/8). Exiting.")
         sys.exit(1)
         
-    # 3. Fetch AI Models
-    print("\n--- 3. Fetching AI Models ---")
-    if AI_ENGINE not in {"rl", "expert", "hybrid"}:
-        raise RuntimeError(f"Unsupported AI engine: {AI_ENGINE}")
-    models = []
-    if AI_ENGINE != "expert":
-        models_res = requests.get(f"{API_BASE}/ai/models", timeout=REQUEST_TIMEOUT)
-        models_res.raise_for_status()
-        models = [m["key"] for m in models_res.json().get("models", []) if m.get("key")]
-    if AI_ENGINE in {"rl", "hybrid"} and not models:
-        raise RuntimeError(f"AI engine '{AI_ENGINE}' requires a model, but /api/ai/models returned none")
-    print(f"Available AI Models: {models}")
-    
-    # Map bot to AI model key
-    bot_models = {}
-    for idx, (username, _) in enumerate(bot_tokens):
-        model_key = models[idx % len(models)] if models else None
-        bot_models[username] = model_key
-        print(f"Bot {username} will use engine: {AI_ENGINE}, model: {model_key or '(none)'}")
+    print(f"\nBoth players use the expert engine; concurrent games: {MAX_CONCURRENT_GAMES}")
         
     # 4. Create Tournament
     print("\n--- 4. Creating Tournament ---")
@@ -189,154 +284,49 @@ def main():
         pairings = pairings_res.json()
         print(f"Found {len(pairings)} pairings in round {round_num}:")
         
-        for p in pairings:
-            p_id = p["pairingId"]
-            w_name = p["whitePlayerName"]
-            b_name = p["blackPlayerName"]
-            is_bye = p.get("isBye", False)
-            
-            if is_bye or b_name == "BYE" or w_name == "BYE":
-                print(f"Pairing {p_id}: {w_name} gets a BYE. Auto-scoring 1-0.")
+        pending_pairings = []
+        for pairing_index, pairing in enumerate(pairings):
+            pairing_id = pairing["pairingId"]
+            white_name = pairing["whitePlayerName"]
+            black_name = pairing["blackPlayerName"]
+            if pairing.get("isBye") or black_name == "BYE" or white_name == "BYE":
+                print(f"Pairing {pairing_id}: {white_name} gets a BYE.")
                 continue
-
-            if p.get("result") is not None:
-                print(f"Pairing {p_id}: {w_name} vs {b_name} already has result {p.get('result')}, skipping.")
+            if pairing.get("result") is not None:
+                print(f"Pairing {pairing_id} already has result {pairing['result']}, skipping.")
                 continue
-                
-            print(f"\nPlaying Game: [White] {w_name} vs [Black] {b_name}")
-            
-            # Simulate game moves between the two models
-            w_model = bot_models.get(w_name)
-            b_model = bot_models.get(b_name)
-            
-            fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
-            moves_history = []
-            san_history = []
-            is_game_over = False
-            step = 0
-            
-            print(f"Simulating AI play: {w_name} ({w_model}) vs {b_name} ({b_model})")
-            game_result = None
+            pending_pairings.append((pairing_index, pairing))
 
-            def publish_live_state(cur_fen, cur_move="", cur_eval=None):
-                try:
-                    live_payload = {
-                        "fen": cur_fen,
-                        "lastMove": cur_move,
-                        "history": san_history,
-                        "moves": [
-                            {
-                                "moveNumber": mv["moveNumber"],
-                                "sanMove": mv["sanMove"],
-                                "evaluation": mv["evaluation"],
-                            }
-                            for mv in moves_history
-                        ],
-                        "evaluation": cur_eval,
-                        "whiteLabel": w_model,
-                        "blackLabel": b_model,
-                    }
-                    requests.post(
-                        f"{API_BASE}/admin/pairings/{p_id}/live-state",
-                        json=live_payload,
-                        headers=admin_headers,
-                        timeout=3,
-                    )
-                except Exception:
-                    pass
+        if not pending_pairings:
+            continue
 
-            publish_live_state(fen)
-            
-            while not is_game_over and step < 60:  # Limit to 60 plies to avoid long runs
-                current_model = w_model if " w " in fen else b_model
-                current_player = w_name if " w " in fen else b_name
-                
-                # Request the move through the authenticated Spring backend.
-                try:
-                    payload = {
-                        "fen": fen,
-                        "aiModel": current_model,
-                        "engine": AI_ENGINE,
-                        "difficulty": AI_DIFFICULTY,
-                    }
-                    move_res = requests.post(
-                        f"{API_BASE}/ai/bot-move",
-                        json=payload,
-                        headers={"Authorization": f"Bearer {bot_token_by_name[current_player]}"},
-                        timeout=REQUEST_TIMEOUT,
-                    )
-                    if move_res.status_code != 200:
-                        raise RuntimeError(
-                            f"Backend bot-move failed ({move_res.status_code}): {move_res.text}"
-                        )
-                        
-                    move_data = move_res.json()
-                    ai_move_san = move_data.get("ai_move_san")
-                    new_fen = move_data.get("fen")
-                    is_game_over = move_data.get("is_game_over", False)
-                    result = move_data.get("result")
-                    
-                    if not ai_move_san:
-                        raise RuntimeError("Backend returned an empty AI move")
-                    if not new_fen:
-                        raise RuntimeError("Backend returned an AI move without the resulting FEN")
-                    if is_game_over:
-                        game_result = result
-                        
-                    evaluation = move_data.get("evaluation", 0.0)
-                    if evaluation is None:
-                        evaluation = 0.0
-                        
-                    moves_history.append({
-                        "moveNumber": (step // 2) + 1,
-                        "sanMove": ai_move_san,
-                        "fenAfterMove": new_fen,
-                        "evaluation": evaluation
-                    })
-                    san_history.append(ai_move_san)
-                    publish_live_state(new_fen, ai_move_san, evaluation)
-                    
-                    fen = new_fen
-                    step += 1
-                except Exception as e:
-                    raise RuntimeError(f"Game {p_id} stopped after {step} plies: {e}") from e
-            
-            # Final game result
-            if is_game_over and game_result in ("1-0", "0-1", "1/2-1/2"):
-                final_result = game_result
-            elif step >= 60:
-                final_result = "1/2-1/2"  # Draw by ply limit
-            else:
-                raise RuntimeError(f"Game {p_id} ended without a valid result from the AI backend")
-                
-            # Build PGN
-            pgn_parts = []
-            for i, mv in enumerate(moves_history):
-                if i % 2 == 0:
-                    pgn_parts.append(f"{mv['moveNumber']}. {mv['sanMove']}")
-                else:
-                    pgn_parts.append(mv['sanMove'])
-            pgn_string = " ".join(pgn_parts)
-            
-            print(f"Game completed in {step} steps. Result: {final_result}")
-            
-            # Submit pairing complete game[]
-            submit_payload = {
-                "result": final_result,
-                "pgnData": pgn_string,
-                "moves": moves_history
-            }
-            sub_res = requests.post(
-                f"{API_BASE}/admin/pairings/{p_id}/complete-game",
+        worker_count = min(MAX_CONCURRENT_GAMES, len(pending_pairings))
+        print(f"Running {len(pending_pairings)} pairings with {worker_count} workers.")
+        completed_games = []
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = []
+            for _, pairing in pending_pairings:
+                futures.append(executor.submit(
+                    simulate_pairing,
+                    pairing,
+                    bot_token_by_name,
+                    admin_headers,
+                ))
+            for future in as_completed(futures):
+                completed_games.append(future.result())
+
+        # Commit results one at a time so only the final result advances the round.
+        for pairing_id, submit_payload in completed_games:
+            submit_res = requests.post(
+                f"{API_BASE}/admin/pairings/{pairing_id}/complete-game",
                 json=submit_payload,
                 headers=admin_headers,
                 timeout=REQUEST_TIMEOUT,
             )
-            if sub_res.status_code == 200:
-                print(f"Simulated game for pairing {p_id} submitted successfully!")
-            else:
+            if submit_res.status_code != 200:
                 raise RuntimeError(
-                    f"Failed to submit game {p_id}: {sub_res.status_code} - {sub_res.text}"
+                    f"Pairing {pairing_id}: failed to submit game "
+                    f"({submit_res.status_code}): {submit_res.text}"
                 )
 
     print("\n--- 8. Tournament Finished Standings ---")
